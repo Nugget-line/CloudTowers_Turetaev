@@ -41,7 +41,7 @@ namespace CloudTowers
         private int selected;
         private int shown;
         private string lastMsg = "";
-        private Scene lastScreen = Scene.Menu;
+        private Scene lastScreen = Scene.Auth;
         private bool lastHasMsg;
 
         public GameForm()
@@ -66,6 +66,13 @@ namespace CloudTowers
             timer.Interval = 33;
             timer.Tick += OnTick;
             timer.Start();
+        }
+
+        // Закрытие окна посреди партии записывается как выход
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            game.QuitSession();
+            base.OnFormClosing(e);
         }
 
         // ---------- Обновление ----------
@@ -113,7 +120,10 @@ namespace CloudTowers
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
+            bool typing = game.IsTextInput;
             HandleKey(e.KeyCode);
+            // Чтобы клавиша, открывшая форму (1 или 2), не напечаталась в поле логина
+            if (!typing) e.SuppressKeyPress = true;
         }
 
         // Стрелки форма перехватывает сама (для переключения фокуса), поэтому ловим их здесь
@@ -129,10 +139,11 @@ namespace CloudTowers
 
         private void HandleKey(Keys code)
         {
-            if (game.Scene == Scene.NameEntry)
+            if (game.IsTextInput)
             {
-                if (code == Keys.Enter) game.ConfirmName();
+                if (code == Keys.Enter) game.ConfirmField();
                 else if (code == Keys.Back) game.Backspace();
+                else if (code == Keys.Escape) game.CancelForm();
                 return;
             }
 
@@ -170,7 +181,7 @@ namespace CloudTowers
         protected override void OnKeyPress(KeyPressEventArgs e)
         {
             base.OnKeyPress(e);
-            if (game.Scene == Scene.NameEntry && !char.IsControl(e.KeyChar))
+            if (game.IsTextInput && !char.IsControl(e.KeyChar))
                 game.TypeChar(e.KeyChar);
         }
 
@@ -186,7 +197,6 @@ namespace CloudTowers
         protected override void OnMouseClick(MouseEventArgs e)
         {
             base.OnMouseClick(e);
-            if (game.Scene == Scene.NameEntry) return;
             if (game.HasMessage)
             {
                 AdvanceMessage();
@@ -209,15 +219,30 @@ namespace CloudTowers
             var list = new List<Btn>();
             switch (game.Scene)
             {
+                case Scene.Auth:
+                    list.Add(new Btn { Label = "1  Вход", Key = 1 });
+                    list.Add(new Btn { Label = "2  Регистрация", Key = 2 });
+                    list.Add(new Btn { Label = "0  Выход", Key = 0 });
+                    LayoutColumn(list);
+                    break;
+
+                case Scene.Login:
+                case Scene.Register:
+                    list.Add(new Btn { Label = "Enter  Далее", Key = 1, Rect = new Rectangle(180, 500, 210, 44) });
+                    list.Add(new Btn { Label = "Esc  Назад", Key = 0, Rect = new Rectangle(410, 500, 210, 44) });
+                    break;
+
                 case Scene.Menu:
                     list.Add(new Btn { Label = "1  Новая игра", Key = 1 });
-                    list.Add(new Btn { Label = "2  Таблица рекордов", Key = 2 });
+                    list.Add(new Btn { Label = "2  Рекорды", Key = 2 });
+                    list.Add(new Btn { Label = "3  Моя статистика", Key = 3 });
                     list.Add(new Btn { Label = "0  Выход", Key = 0 });
-                    for (int i = 0; i < list.Count; i++)
-                        list[i].Rect = new Rectangle(220, 290 + i * 64, 360, 50);
+                    LayoutColumn(list);
                     break;
 
                 case Scene.Records:
+                case Scene.Stats:
+                case Scene.Result:
                     list.Add(new Btn { Label = "0  В меню", Key = 0, Rect = new Rectangle(300, 510, 200, 48) });
                     break;
 
@@ -259,6 +284,12 @@ namespace CloudTowers
             return list;
         }
 
+        private static void LayoutColumn(List<Btn> list)
+        {
+            for (int i = 0; i < list.Count; i++)
+                list[i].Rect = new Rectangle(220, 282 + i * 56, 360, 46);
+        }
+
         private static void LayoutRow(List<Btn> list)
         {
             int gap = 12;
@@ -277,9 +308,13 @@ namespace CloudTowers
 
             switch (game.Scene)
             {
+                case Scene.Auth:
                 case Scene.Menu: DrawMenu(g); break;
+                case Scene.Login:
+                case Scene.Register: DrawForm(g); break;
                 case Scene.Records: DrawRecords(g); break;
-                case Scene.NameEntry: DrawNameEntry(g); break;
+                case Scene.Stats: DrawStats(g); break;
+                case Scene.Result: DrawResult(g); break;
                 default: DrawPlay(g); break;
             }
         }
@@ -407,6 +442,7 @@ namespace CloudTowers
             g.FillRectangle(Brushes.Yellow, 155, 542, fill, 20);
             g.DrawString(h.Hp + "/" + h.MaxHp, fSmall, Brushes.White, 262, 542);
 
+            g.DrawString(AuthScreen.CurrentUserName, fSmall, Brushes.Yellow, 545, 542);
             g.DrawString("Раунд: " + game.Round, fSmall, Brushes.White, 345, 542);
             g.DrawString("Золото: " + h.Gold + "  Очки: " + h.Score + "  Пироги: " + h.Pies + "  Торты: " + h.Cakes,
                 fSmall, Brushes.White, 50, 568);
@@ -471,10 +507,14 @@ namespace CloudTowers
             g.DrawString("CloudTowers " + Game.Version + " — текстовая RPG", fMed, Brushes.White, new RectangleF(0, 160, W, 30), center);
             DrawHero(g, 400, 260, 1.2f);
 
-            var rect = new Rectangle(190, 270, 420, 215);
+            var rect = new Rectangle(190, 270, 420, 240);
             using (var bb = new SolidBrush(Color.FromArgb(200, Color.Black)))
                 g.FillRectangle(bb, rect);
             DrawButtons(g);
+
+            string status = game.Scene == Scene.Menu ? "Игрок: " + AuthScreen.CurrentUserName : "";
+            g.DrawString(status, fSmall, Brushes.Black, new RectangleF(0, 192, W, 22), center);
+            g.DrawString(game.Notice, fSmall, Brushes.Black, new RectangleF(0, 515, W, 22), center);
 
             g.DrawString("Стрелки + Enter, цифры или мышь", fSmall, Brushes.Black, new RectangleF(0, 540, W, 24), center);
             g.DrawString("Абильмансур Туретаев, ПО 25-Z", fSmall, Brushes.Black, new RectangleF(0, 565, W, 24), center);
@@ -486,26 +526,79 @@ namespace CloudTowers
             DrawBox(g, new Rectangle(100, 60, 600, 430));
             g.DrawString("ТАБЛИЦА РЕКОРДОВ", fBig, Brushes.Yellow, new RectangleF(100, 75, 600, 50), center);
 
-            if (game.Records.Count == 0)
+            if (game.DataNote != "")
             {
-                g.DrawString("Пока пусто. Пройди игру!", fMed, Brushes.White, new RectangleF(100, 200, 600, 40), center);
+                g.DrawString(game.DataNote, fMed, Brushes.White, new RectangleF(100, 200, 600, 40), center);
             }
             else
             {
-                for (int i = 0; i < game.Records.Count; i++)
+                g.DrawString("№   Игрок", fMed, Brushes.Gray, 140, 140);
+                g.DrawString("Лучший счёт", fMed, Brushes.Gray, 500, 140);
+                for (int i = 0; i < game.TopPlayers.Count; i++)
                 {
-                    RecordEntry r = game.Records[i];
-                    float y = 150 + i * 56;
-                    g.DrawString((i + 1) + ".", fBig, Brushes.White, 130, y);
-                    g.DrawString(r.Name, fBig, Brushes.White, 190, y);
-                    g.DrawString(r.Score.ToString(), fBig, Brushes.Yellow, 450, y);
-                    g.DrawString(r.Date, fSmall, Brushes.Gray, 560, y + 8);
+                    float y = 190 + i * 52;
+                    g.DrawString((i + 1) + ".", fMed, Brushes.White, 140, y);
+                    g.DrawString(game.TopPlayers[i].Name, fMed, Brushes.White, 188, y);
+                    g.DrawString(game.TopPlayers[i].Best.ToString(), fMed, Brushes.Yellow, 500, y);
                 }
             }
             DrawButtons(g);
         }
 
-        private void DrawNameEntry(Graphics g)
+        private void DrawStats(Graphics g)
+        {
+            DrawSky(g, H);
+            DrawBox(g, new Rectangle(100, 60, 600, 430));
+            g.DrawString("МОЯ СТАТИСТИКА", fBig, Brushes.Yellow, new RectangleF(100, 75, 600, 50), center);
+
+            if (game.DataNote != "")
+            {
+                g.DrawString(game.DataNote, fMed, Brushes.White, new RectangleF(100, 200, 600, 40), center);
+            }
+            else
+            {
+                string last = game.StatLast.HasValue ? game.StatLast.Value.ToString("dd.MM.yyyy HH:mm") : "-";
+                string[] names = { "Игрок", "Всего партий", "Побед", "Лучший счёт", "Последняя игра" };
+                string[] values =
+                {
+                    AuthScreen.CurrentUserName, game.StatGames.ToString(), game.StatWins.ToString(),
+                    game.StatBest.ToString(), last
+                };
+                for (int i = 0; i < names.Length; i++)
+                {
+                    g.DrawString(names[i], fMed, Brushes.White, 140, 160 + i * 52);
+                    g.DrawString(values[i], fMed, Brushes.Yellow, 400, 160 + i * 52);
+                }
+            }
+            DrawButtons(g);
+        }
+
+        private void DrawForm(Graphics g)
+        {
+            DrawSky(g, H);
+            DrawBox(g, new Rectangle(130, 80, 540, 400));
+            bool register = game.Scene == Scene.Register;
+            g.DrawString(register ? "РЕГИСТРАЦИЯ" : "ВХОД", fBig, Brushes.Yellow, new RectangleF(130, 95, 540, 50), center);
+
+            DrawField(g, "Логин:", game.LoginText, 0, 160);
+            DrawField(g, "Пароль:", new string('*', game.PasswordText.Length), 1, 245);
+            if (register) DrawField(g, "Повторите пароль:", new string('*', game.RepeatText.Length), 2, 330);
+
+            g.DrawString(game.Notice, fSmall, Brushes.OrangeRed, new RectangleF(130, 425, 540, 40), center);
+            DrawButtons(g);
+        }
+
+        private void DrawField(Graphics g, string label, string value, int field, int y)
+        {
+            bool active = game.Field == field;
+            g.DrawString(label, fMed, active ? Brushes.Yellow : Brushes.White, 170, y);
+            using (var p = new Pen(active ? Color.Yellow : Color.Gray, 2))
+                g.DrawRectangle(p, 170, y + 30, 460, 38);
+            string cursor = active && frame % 30 < 15 ? "_" : "";
+            g.DrawString(value + cursor, fMed, Brushes.White, 178, y + 37);
+        }
+
+        private void DrawResult(Graphics g)
         {
             DrawSky(g, H);
             DrawBox(g, new Rectangle(130, 110, 540, 360));
@@ -517,11 +610,10 @@ namespace CloudTowers
                 ? (game.GotPeaceBonus ? "Мирное прохождение! +50 очков." : "Ты прошёл все башни.")
                 : "Герой упал с облаков.";
             g.DrawString(line, fMed, Brushes.White, new RectangleF(130, 200, 540, 36), center);
-            g.DrawString("Очки: " + game.Hero.Score, fBig, Brushes.Yellow, new RectangleF(130, 250, 540, 44), center);
-            g.DrawString("Введи имя и нажми Enter:", fMed, Brushes.White, new RectangleF(130, 320, 540, 36), center);
-
-            string name = game.PlayerName + (frame % 30 < 15 ? "_" : " ");
-            g.DrawString(name, fBig, Brushes.White, new RectangleF(130, 370, 540, 50), center);
+            g.DrawString("Очки: " + game.Hero.Score, fBig, Brushes.Yellow, new RectangleF(130, 260, 540, 44), center);
+            g.DrawString(AuthScreen.CurrentUserName, fMed, Brushes.White, new RectangleF(130, 330, 540, 36), center);
+            g.DrawString(game.SaveNote, fSmall, Brushes.White, new RectangleF(130, 390, 540, 36), center);
+            DrawButtons(g);
         }
 
         // ---------- Спрайты (рисуются фигурами) ----------

@@ -1,14 +1,15 @@
 using System;
 using System.Collections.Generic;
+using MySqlConnector;
 
 namespace CloudTowers
 {
-    public enum Scene { Menu, Records, Building, Fork, Battle, Shop, NameEntry }
+    public enum Scene { Auth, Login, Register, Menu, Records, Stats, Building, Fork, Battle, Shop, Result }
 
     // Вся логика игры. Рисованием и вводом занимается GameForm.
     public class Game
     {
-        public const string Version = "v0.5";
+        public const string Version = "v0.8";
 
         // Стартовые значения состояния (константы)
         public const int StartHealth = 100;
@@ -36,7 +37,7 @@ namespace CloudTowers
         public static readonly string[] PathNames = { "Налево", "Прямо", "Направо" };
         private static readonly string[] BuildingNames = { "Нижние облака", "Грозовая башня" };
 
-        public Scene Scene = Scene.Menu;
+        public Scene Scene = Scene.Auth;
         public Hero Hero = new Hero();
         public Enemy Enemy;
         public int Building;
@@ -48,11 +49,28 @@ namespace CloudTowers
         public string Info = "";
         public string ShopInfo = "";
         public string ForkNote = "";
-        public string PlayerName = "";
         public bool ExitRequested;
         public int HeroHurt;
         public int EnemyHurt;
-        public List<RecordEntry> Records = new List<RecordEntry>();
+        public string Notice = "";      // сообщение на экранах входа и в меню
+        public string SaveNote = "";    // сохранилась ли партия
+        public string DataNote = "";    // почему нет рекордов или статистики
+
+        // Поля ввода на экранах входа и регистрации
+        public string LoginText = "";
+        public string PasswordText = "";
+        public string RepeatText = "";
+        public int Field;               // 0 логин, 1 пароль, 2 повтор пароля
+
+        // Данные из базы
+        public List<(string Name, int Best)> TopPlayers = new List<(string Name, int Best)>();
+        public int StatGames;
+        public int StatWins;
+        public int StatBest;
+        public DateTime? StatLast;
+
+        private const string Difficulty = "normal";   // выбора сложности в игре пока нет
+        private long sessionId = -1;                  // -1: партия не записывается
 
         // Список ещё не встреченных жителей (R4) и варианты текущей развилки
         private readonly List<Enemy> monsters = new List<Enemy>();
@@ -60,6 +78,16 @@ namespace CloudTowers
 
         private readonly Queue<string> msgs = new Queue<string>();
         private Action onDone;
+
+        public Game()
+        {
+            if (!Database.TestConnection()) StartGuestMode();
+        }
+
+        public bool IsTextInput
+        {
+            get { return Scene == Scene.Login || Scene == Scene.Register; }
+        }
 
         public string BuildingName
         {
@@ -99,13 +127,28 @@ namespace CloudTowers
         {
             switch (Scene)
             {
+                case Scene.Auth:
+                    if (key == 1) OpenForm(Scene.Login);
+                    else if (key == 2) OpenForm(Scene.Register);
+                    else if (key == 0) ExitRequested = true;
+                    break;
+
+                case Scene.Login:
+                case Scene.Register:
+                    if (key == 1) ConfirmField();
+                    else if (key == 0) CancelForm();
+                    break;
+
                 case Scene.Menu:
                     if (key == 1) NewGame();
                     else if (key == 2) ShowRecords();
+                    else if (key == 3) ShowStats();
                     else if (key == 0) ExitRequested = true;
                     break;
 
                 case Scene.Records:
+                case Scene.Stats:
+                case Scene.Result:
                     if (key == 0) Scene = Scene.Menu;
                     break;
 
@@ -114,7 +157,7 @@ namespace CloudTowers
                     else if (key == 2) OpenShop();
                     else if (key == 4) UseItem(false, false);
                     else if (key == 5) UseItem(false, true);
-                    else if (key == 0) Scene = Scene.Menu;
+                    else if (key == 0) { QuitSession(); Scene = Scene.Menu; }
                     break;
 
                 case Scene.Fork:
@@ -153,26 +196,176 @@ namespace CloudTowers
             }
         }
 
+        // ---------- Вход и регистрация ----------
+
         public void TypeChar(char c)
         {
-            if (Scene != Scene.NameEntry || PlayerName.Length >= 12) return;
-            if (char.IsLetterOrDigit(c) || c == ' ' || c == '_' || c == '-')
-                PlayerName += c;
+            if (!IsTextInput) return;
+            if (Field == 0) { if (LoginText.Length < 20) LoginText += c; }
+            else if (Field == 1) { if (PasswordText.Length < 30) PasswordText += c; }
+            else if (RepeatText.Length < 30) RepeatText += c;
         }
 
         public void Backspace()
         {
-            if (Scene == Scene.NameEntry && PlayerName.Length > 0)
-                PlayerName = PlayerName.Substring(0, PlayerName.Length - 1);
+            if (!IsTextInput) return;
+            if (Field == 0) LoginText = CutLast(LoginText);
+            else if (Field == 1) PasswordText = CutLast(PasswordText);
+            else RepeatText = CutLast(RepeatText);
         }
 
-        public void ConfirmName()
+        private static string CutLast(string text)
         {
-            if (Scene != Scene.NameEntry) return;
-            string name = PlayerName.Trim();
-            if (name.Length == 0) name = "Герой";
-            RecordsManager.Add(name, Hero.Score);
-            ShowRecords();
+            return text.Length > 0 ? text.Substring(0, text.Length - 1) : text;
+        }
+
+        private void OpenForm(Scene form)
+        {
+            ClearForm();
+            Notice = "";
+            Scene = form;
+        }
+
+        private void ClearForm()
+        {
+            LoginText = "";
+            PasswordText = "";
+            RepeatText = "";
+            Field = 0;
+        }
+
+        public void CancelForm()
+        {
+            if (!IsTextInput) return;
+            ClearForm();
+            Notice = "";
+            Scene = Scene.Auth;
+        }
+
+        // Enter: проверить текущее поле и перейти дальше
+        public void ConfirmField()
+        {
+            if (!IsTextInput) return;
+            Notice = "";
+            if (Scene == Scene.Login)
+            {
+                if (Field == 0) Field = 1;
+                else TryLogin();
+                return;
+            }
+
+            if (Field == 0)
+            {
+                string error = AuthScreen.CheckLogin(LoginText);
+                if (error == null) Field = 1;
+                else { Notice = error; LoginText = ""; }
+            }
+            else if (Field == 1)
+            {
+                string error = AuthScreen.CheckPassword(PasswordText);
+                if (error == null) Field = 2;
+                else { Notice = error; PasswordText = ""; }
+            }
+            else if (RepeatText != PasswordText)
+            {
+                Notice = "Пароли не совпадают";
+                PasswordText = "";
+                RepeatText = "";
+                Field = 1;
+            }
+            else TryRegister();
+        }
+
+        private void TryLogin()
+        {
+            try
+            {
+                string name = LoginText.Trim();
+                int id = Database.Login(name, PasswordText);
+                if (id == -1)
+                {
+                    ClearForm();
+                    Notice = "Неверный логин или пароль";
+                    return;
+                }
+                AuthScreen.SignIn(id, name);
+                ClearForm();
+                Notice = "Добро пожаловать, " + name + "!";
+                Scene = Scene.Menu;
+            }
+            catch (MySqlException)
+            {
+                StartGuestMode();
+            }
+        }
+
+        private void TryRegister()
+        {
+            try
+            {
+                if (Database.Register(LoginText, PasswordText))
+                {
+                    ClearForm();
+                    Notice = "Регистрация успешна. Теперь войдите.";
+                    Scene = Scene.Auth;
+                }
+                else
+                {
+                    ClearForm();
+                    Notice = "Такой игрок уже есть";
+                }
+            }
+            catch (MySqlException)
+            {
+                StartGuestMode();
+            }
+        }
+
+        private void StartGuestMode()
+        {
+            AuthScreen.SetGuest();
+            ClearForm();
+            Notice = "Сервер недоступен, игра без сохранения";
+            Scene = Scene.Menu;
+        }
+
+        // ---------- Запись партии ----------
+
+        private void StartSession()
+        {
+            sessionId = -1;
+            SaveNote = "Партия не сохраняется";
+            if (AuthScreen.IsGuest) return;
+            try
+            {
+                sessionId = Database.StartSession(AuthScreen.CurrentUserId, Difficulty);
+                SaveNote = "";
+            }
+            catch (MySqlException)
+            {
+                SaveNote = "Сервер недоступен, партия не сохраняется";
+            }
+        }
+
+        private void EndSession(string result)
+        {
+            if (sessionId == -1) return;
+            try
+            {
+                Database.EndSession(sessionId, Hero.Score, result);
+                SaveNote = "Результат сохранён";
+            }
+            catch (MySqlException)
+            {
+                SaveNote = "Сервер недоступен, результат не сохранён";
+            }
+            sessionId = -1;
+        }
+
+        // Выход из незаконченной партии (кнопка 0 или закрытие окна)
+        public void QuitSession()
+        {
+            EndSession("quit");
         }
 
         // ---------- Списки (R4) ----------
@@ -237,8 +430,46 @@ namespace CloudTowers
 
         private void ShowRecords()
         {
-            Records = RecordsManager.Load();
+            TopPlayers.Clear();
+            DataNote = "";
             Scene = Scene.Records;
+            if (AuthScreen.IsGuest)
+            {
+                DataNote = "Рекорды недоступны в режиме гостя";
+                return;
+            }
+            try
+            {
+                TopPlayers = Database.GetTopPlayers();
+                if (TopPlayers.Count == 0) DataNote = "Пока пусто. Сыграй партию!";
+            }
+            catch (MySqlException)
+            {
+                DataNote = "Сервер недоступен";
+            }
+        }
+
+        private void ShowStats()
+        {
+            DataNote = "";
+            Scene = Scene.Stats;
+            if (AuthScreen.IsGuest)
+            {
+                DataNote = "Статистика недоступна в режиме гостя";
+                return;
+            }
+            try
+            {
+                var stats = Database.GetStats(AuthScreen.CurrentUserId);
+                StatGames = stats.Games;
+                StatWins = stats.Wins;
+                StatBest = stats.Best;
+                StatLast = stats.Last;
+            }
+            catch (MySqlException)
+            {
+                DataNote = "Сервер недоступен";
+            }
         }
 
         // Сбрасывает всё состояние партии к стартовым значениям
@@ -262,7 +493,10 @@ namespace CloudTowers
         private void NewGame()
         {
             ResetState();
+            Notice = "";
             Info = "* Ты стоишь на краю здания «Нижние облака». Впереди слышны шорохи.";
+            StartSession();
+            if (!AuthScreen.IsGuest && sessionId == -1) Info = "* " + SaveNote + ".";
             Scene = Scene.Building;
         }
 
@@ -422,8 +656,8 @@ namespace CloudTowers
             Won = won;
             GotPeaceBonus = won && !KilledAnyone;
             if (GotPeaceBonus) Hero.Score += PeaceBonus;
-            PlayerName = "";
-            Scene = Scene.NameEntry;
+            EndSession(won ? "win" : "lose");
+            Scene = Scene.Result;
         }
     }
 }
