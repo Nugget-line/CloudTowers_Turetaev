@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+
 namespace CloudTowers
 {
     // Базовый класс: общие свойства героя и врагов
@@ -18,6 +20,13 @@ namespace CloudTowers
         public int Score;
         public int Pies;
         public int Cakes;
+        public int Elixirs;
+
+        // Дары облаков (баффы)
+        public int BonusAtk;      // добавка к урону
+        public int Regen;         // лечение в конце каждого раунда
+        public int CritChance;    // шанс критического удара, %
+        public List<int> BuffIds = new List<int>();
 
         public Hero()
         {
@@ -37,7 +46,8 @@ namespace CloudTowers
     {
         public const int BossId = 5;
 
-        public int Kind;          // для рисования: 0 кот, 1 голубь, 2 босс, 3 лиса, 4 филин, 5 слизень
+        public int DbId;          // id в таблице enemies
+        public int Kind;          // для рисования: 0 кот, 1 голубь, 2 босс, 3 лиса, 4 филин, 5 слизень, 6 заяц, 7 медуза, 8 молниевая сова, 9 ёж
         public int RewardGold;
         public int RewardScore;
         public int Talks;
